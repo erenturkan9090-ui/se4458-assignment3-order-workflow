@@ -4,7 +4,7 @@ An order processing system built with AWS Step Functions, AWS Lambda, Amazon Eve
 
 An order is submitted by uploading a JSON file to S3. EventBridge starts the order workflow, which validates the order, checks the customer and the stock, calculates the total, takes the (simulated) payment, updates the inventory and notifies the customer. A second workflow runs on a schedule and writes a summary report to S3.
 
-**Demo video:** _add link here_
+**Demo video:** https://drive.google.com/file/d/17JhOAlTc8IlgVDTCRPsideVFlHkZyBc0/view?usp=sharing
 
 ## Contents
 
