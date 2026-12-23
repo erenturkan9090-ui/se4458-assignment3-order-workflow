@@ -1,0 +1,12 @@
+{
+  "orderId": "ORD-1009",
+  "customerId": "CUST-102",
+  "items": [
+    {
+      "productId": "P300",
+      "quantity": 2
+    }
+  ],
+  "paymentMethod": "PAYPAL",
+  "deliveryType": "EXPRESS"
+}

@@ -1,0 +1,15 @@
+{
+  "orderId": "ORD-1007",
+  "customerId": "CUST-101",
+  "items": [
+    {
+      "productId": "P100",
+      "quantity": 1
+    }
+  ],
+  "paymentMethod": "CREDIT_CARD",
+  "deliveryType": "STANDARD",
+  "simulation": {
+    "payment": "PERMANENT_FAILURE"
+  }
+}

@@ -1,0 +1,596 @@
+{
+  "Comment": "Order processing workflow. Started by EventBridge when an order JSON file is uploaded to s3://<orders-bucket>/incoming/.",
+  "StartAt": "LoadOrder",
+  "States": {
+    "LoadOrder": {
+      "Type": "Task",
+      "Comment": "Read and parse the uploaded order file from S3.",
+      "Resource": "${LoadOrderFunctionArn}",
+      "Parameters": {
+        "bucket.$": "$.detail.bucket.name",
+        "key.$": "$.detail.object.key"
+      },
+      "ResultPath": "$",
+      "Retry": [
+        {
+          "ErrorEquals": ["Lambda.ServiceException", "Lambda.AWSLambdaException", "Lambda.SdkClientException", "Lambda.TooManyRequestsException"],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "ResultPath": "$.error",
+          "Next": "LoadFailed"
+        }
+      ],
+      "Next": "ValidateOrder"
+    },
+    "LoadFailed": {
+      "Type": "Pass",
+      "Comment": "The file could not be read. Shape the state so the failure can still be recorded.",
+      "Parameters": {
+        "source": {
+          "bucket.$": "$.detail.bucket.name",
+          "key.$": "$.detail.object.key"
+        },
+        "order": null,
+        "error.$": "$.error",
+        "rejection": {
+          "reason": "SYSTEM_ERROR"
+        }
+      },
+      "Next": "RecordRejection"
+    },
+    "ValidateOrder": {
+      "Type": "Task",
+      "Comment": "Structural validation: required fields, types, quantities, payment and delivery types.",
+      "Resource": "${ValidateOrderFunctionArn}",
+      "Parameters": {
+        "order.$": "$.order",
+        "parseError.$": "$.parseError"
+      },
+      "ResultPath": "$.validation",
+      "Retry": [
+        {
+          "ErrorEquals": ["Lambda.ServiceException", "Lambda.AWSLambdaException", "Lambda.SdkClientException", "Lambda.TooManyRequestsException"],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "ResultPath": "$.error",
+          "Next": "RejectSystemError"
+        }
+      ],
+      "Next": "IsOrderValid"
+    },
+    "IsOrderValid": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Variable": "$.validation.valid",
+          "BooleanEquals": true,
+          "Next": "PrepareOrder"
+        }
+      ],
+      "Default": "RejectInvalidOrder"
+    },
+    "PrepareOrder": {
+      "Type": "Pass",
+      "Comment": "Continue with the normalized order only.",
+      "Parameters": {
+        "source.$": "$.source",
+        "order.$": "$.validation.order"
+      },
+      "Next": "ClaimOrder"
+    },
+    "ClaimOrder": {
+      "Type": "Task",
+      "Comment": "Idempotency gate: create the order record only if this orderId has never been seen. A duplicate submission fails the condition and stops here, before any payment or inventory change.",
+      "Resource": "arn:aws:states:::dynamodb:putItem",
+      "Parameters": {
+        "TableName": "${OrdersTableName}",
+        "Item": {
+          "orderId": { "S.$": "$.order.orderId" },
+          "customerId": { "S.$": "$.order.customerId" },
+          "status": { "S": "PROCESSING" },
+          "paymentAttempts": { "N": "0" },
+          "createdAt": { "S.$": "$$.State.EnteredTime" },
+          "sourceKey": { "S.$": "$.source.key" },
+          "executionArn": { "S.$": "$$.Execution.Id" }
+        },
+        "ConditionExpression": "attribute_not_exists(orderId)"
+      },
+      "ResultPath": null,
+      "Retry": [
+        {
+          "ErrorEquals": ["DynamoDB.ProvisionedThroughputExceededException", "DynamoDB.ThrottlingException", "DynamoDB.InternalServerErrorException", "DynamoDB.RequestLimitExceededException"],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["DynamoDB.ConditionalCheckFailedException"],
+          "ResultPath": "$.error",
+          "Next": "RecordDuplicateAttempt"
+        },
+        {
+          "ErrorEquals": ["States.ALL"],
+          "ResultPath": "$.error",
+          "Next": "RejectSystemError"
+        }
+      ],
+      "Next": "RunChecks"
+    },
+    "RecordDuplicateAttempt": {
+      "Type": "Task",
+      "Comment": "Count the duplicate on the original order (audit trail). Payment and inventory are not touched.",
+      "Resource": "arn:aws:states:::dynamodb:updateItem",
+      "Parameters": {
+        "TableName": "${OrdersTableName}",
+        "Key": {
+          "orderId": { "S.$": "$.order.orderId" }
+        },
+        "UpdateExpression": "ADD duplicateSubmissions :one SET lastDuplicateKey = :key, lastDuplicateAt = :at",
+        "ExpressionAttributeValues": {
+          ":one": { "N": "1" },
+          ":key": { "S.$": "$.source.key" },
+          ":at": { "S.$": "$$.State.EnteredTime" }
+        }
+      },
+      "ResultPath": null,
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "ResultPath": "$.auditError",
+          "Next": "DuplicateOrderIgnored"
+        }
+      ],
+      "Next": "DuplicateOrderIgnored"
+    },
+    "DuplicateOrderIgnored": {
+      "Type": "Succeed",
+      "Comment": "Duplicate submission: the original order is not processed again."
+    },
+    "RunChecks": {
+      "Type": "Parallel",
+      "Comment": "Customer eligibility and product availability do not depend on each other, so they run in parallel.",
+      "Branches": [
+        {
+          "StartAt": "CheckCustomer",
+          "States": {
+            "CheckCustomer": {
+              "Type": "Task",
+              "Resource": "${CheckCustomerFunctionArn}",
+              "Parameters": {
+                "customerId.$": "$.order.customerId"
+              },
+              "Retry": [
+                {
+                  "ErrorEquals": ["Lambda.ServiceException", "Lambda.AWSLambdaException", "Lambda.SdkClientException", "Lambda.TooManyRequestsException"],
+                  "IntervalSeconds": 1,
+                  "MaxAttempts": 3,
+                  "BackoffRate": 2
+                }
+              ],
+              "End": true
+            }
+          }
+        },
+        {
+          "StartAt": "CheckItems",
+          "States": {
+            "CheckItems": {
+              "Type": "Map",
+              "Comment": "One iteration per order line.",
+              "ItemsPath": "$.order.items",
+              "ItemSelector": {
+                "productId.$": "$$.Map.Item.Value.productId",
+                "quantity.$": "$$.Map.Item.Value.quantity"
+              },
+              "MaxConcurrency": 10,
+              "ItemProcessor": {
+                "ProcessorConfig": {
+                  "Mode": "INLINE"
+                },
+                "StartAt": "CheckItemAvailability",
+                "States": {
+                  "CheckItemAvailability": {
+                    "Type": "Task",
+                    "Resource": "${CheckItemAvailabilityFunctionArn}",
+                    "Retry": [
+                      {
+                        "ErrorEquals": ["Lambda.ServiceException", "Lambda.AWSLambdaException", "Lambda.SdkClientException", "Lambda.TooManyRequestsException"],
+                        "IntervalSeconds": 1,
+                        "MaxAttempts": 3,
+                        "BackoffRate": 2
+                      }
+                    ],
+                    "End": true
+                  }
+                }
+              },
+              "End": true
+            }
+          }
+        }
+      ],
+      "ResultSelector": {
+        "customer.$": "$[0]",
+        "items.$": "$[1]",
+        "unknownProducts.$": "$[1][?(@.found == false)]",
+        "unavailableItems.$": "$[1][?(@.available == false)]"
+      },
+      "ResultPath": "$.checks",
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "ResultPath": "$.error",
+          "Next": "RejectSystemError"
+        }
+      ],
+      "Next": "EvaluateChecks"
+    },
+    "EvaluateChecks": {
+      "Type": "Choice",
+      "Comment": "Business rules: blocked customers, unknown products and insufficient stock reject the order.",
+      "Choices": [
+        {
+          "Variable": "$.checks.customer.exists",
+          "BooleanEquals": false,
+          "Next": "RejectCustomerNotFound"
+        },
+        {
+          "Variable": "$.checks.customer.eligible",
+          "BooleanEquals": false,
+          "Next": "RejectCustomerBlocked"
+        },
+        {
+          "Variable": "$.checks.unknownProducts[0]",
+          "IsPresent": true,
+          "Next": "RejectProductNotFound"
+        },
+        {
+          "Variable": "$.checks.unavailableItems[0]",
+          "IsPresent": true,
+          "Next": "RejectInsufficientStock"
+        }
+      ],
+      "Default": "CalculateTotal"
+    },
+    "CalculateTotal": {
+      "Type": "Task",
+      "Comment": "Subtotal from database prices, 10% discount above $500, $15 for EXPRESS delivery.",
+      "Resource": "${CalculateTotalFunctionArn}",
+      "Parameters": {
+        "order.$": "$.order",
+        "items.$": "$.checks.items"
+      },
+      "ResultPath": "$.pricing",
+      "Retry": [
+        {
+          "ErrorEquals": ["Lambda.ServiceException", "Lambda.AWSLambdaException", "Lambda.SdkClientException", "Lambda.TooManyRequestsException"],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "ResultPath": "$.error",
+          "Next": "RejectSystemError"
+        }
+      ],
+      "Next": "ProcessPayment"
+    },
+    "ProcessPayment": {
+      "Type": "Task",
+      "Comment": "Simulated payment, idempotent per orderId. Temporary failures are retried with exponential backoff (2s, 4s, 8s).",
+      "Resource": "${ProcessPaymentFunctionArn}",
+      "Parameters": {
+        "orderId.$": "$.order.orderId",
+        "amount.$": "$.pricing.totalAmount",
+        "paymentMethod.$": "$.order.paymentMethod",
+        "simulation.$": "$.order.simulation.payment"
+      },
+      "ResultPath": "$.payment",
+      "Retry": [
+        {
+          "ErrorEquals": ["TemporaryPaymentError"],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        },
+        {
+          "ErrorEquals": ["Lambda.ServiceException", "Lambda.AWSLambdaException", "Lambda.SdkClientException", "Lambda.TooManyRequestsException"],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["PermanentPaymentError"],
+          "ResultPath": "$.error",
+          "Next": "RejectPaymentDeclined"
+        },
+        {
+          "ErrorEquals": ["TemporaryPaymentError"],
+          "ResultPath": "$.error",
+          "Next": "RejectPaymentUnavailable"
+        },
+        {
+          "ErrorEquals": ["States.ALL"],
+          "ResultPath": "$.error",
+          "Next": "RefundAfterSystemError"
+        }
+      ],
+      "Next": "FinalizeOrder"
+    },
+    "FinalizeOrder": {
+      "Type": "Task",
+      "Comment": "One DynamoDB transaction: deduct stock for every item (only if enough is left) and mark the order CONFIRMED with its price snapshot.",
+      "Resource": "${FinalizeOrderFunctionArn}",
+      "Parameters": {
+        "orderId.$": "$.order.orderId",
+        "customerId.$": "$.order.customerId",
+        "deliveryType.$": "$.order.deliveryType",
+        "paymentMethod.$": "$.order.paymentMethod",
+        "pricing.$": "$.pricing",
+        "payment.$": "$.payment"
+      },
+      "ResultPath": "$.finalize",
+      "Retry": [
+        {
+          "ErrorEquals": ["Lambda.ServiceException", "Lambda.AWSLambdaException", "Lambda.SdkClientException", "Lambda.TooManyRequestsException", "ClientError"],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["InsufficientStockError"],
+          "ResultPath": "$.error",
+          "Next": "RefundAfterStockConflict"
+        },
+        {
+          "ErrorEquals": ["States.ALL"],
+          "ResultPath": "$.error",
+          "Next": "RefundAfterSystemError"
+        }
+      ],
+      "Next": "NotifyCustomer"
+    },
+    "RefundAfterStockConflict": {
+      "Type": "Task",
+      "Comment": "Compensation: payment succeeded but the last units were taken by a concurrent order.",
+      "Resource": "${RefundPaymentFunctionArn}",
+      "Parameters": {
+        "orderId.$": "$.order.orderId"
+      },
+      "ResultPath": "$.refund",
+      "Retry": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "ResultPath": "$.refundError",
+          "Next": "RejectSystemError"
+        }
+      ],
+      "Next": "RejectStockConflict"
+    },
+    "RefundAfterSystemError": {
+      "Type": "Task",
+      "Comment": "Compensation after an unexpected error. Does nothing if the payment was never captured.",
+      "Resource": "${RefundPaymentFunctionArn}",
+      "Parameters": {
+        "orderId.$": "$.order.orderId"
+      },
+      "ResultPath": "$.refund",
+      "Retry": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "ResultPath": "$.refundError",
+          "Next": "RejectSystemError"
+        }
+      ],
+      "Next": "RejectSystemError"
+    },
+    "NotifyCustomer": {
+      "Type": "Task",
+      "Comment": "Simulated e-mail. The order is already confirmed; a failure here never leads back to payment.",
+      "Resource": "${NotifyCustomerFunctionArn}",
+      "Parameters": {
+        "orderId.$": "$.order.orderId",
+        "customerId.$": "$.order.customerId",
+        "totalAmount.$": "$.pricing.totalAmount",
+        "simulation.$": "$.order.simulation.notification"
+      },
+      "ResultPath": "$.notification",
+      "Retry": [
+        {
+          "ErrorEquals": ["NotificationError"],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 2,
+          "BackoffRate": 2
+        },
+        {
+          "ErrorEquals": ["Lambda.ServiceException", "Lambda.AWSLambdaException", "Lambda.SdkClientException", "Lambda.TooManyRequestsException"],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "ResultPath": "$.notificationError",
+          "Next": "MarkNotificationFailed"
+        }
+      ],
+      "Next": "OrderConfirmed"
+    },
+    "MarkNotificationFailed": {
+      "Type": "Task",
+      "Comment": "Keep the order confirmed and flag the notification for a later resend.",
+      "Resource": "arn:aws:states:::dynamodb:updateItem",
+      "Parameters": {
+        "TableName": "${OrdersTableName}",
+        "Key": {
+          "orderId": { "S.$": "$.order.orderId" }
+        },
+        "UpdateExpression": "SET notificationStatus = :failed, notificationError = :err",
+        "ExpressionAttributeValues": {
+          ":failed": { "S": "FAILED" },
+          ":err": { "S.$": "$.notificationError.Error" }
+        }
+      },
+      "ResultPath": null,
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "ResultPath": "$.markError",
+          "Next": "OrderConfirmed"
+        }
+      ],
+      "Next": "OrderConfirmed"
+    },
+    "OrderConfirmed": {
+      "Type": "Succeed",
+      "Comment": "Order paid, inventory updated, result persisted."
+    },
+    "RejectInvalidOrder": {
+      "Type": "Pass",
+      "Result": { "reason": "INVALID_ORDER" },
+      "ResultPath": "$.rejection",
+      "Next": "RecordRejection"
+    },
+    "RejectCustomerNotFound": {
+      "Type": "Pass",
+      "Result": { "reason": "CUSTOMER_NOT_FOUND" },
+      "ResultPath": "$.rejection",
+      "Next": "RecordRejection"
+    },
+    "RejectCustomerBlocked": {
+      "Type": "Pass",
+      "Result": { "reason": "CUSTOMER_BLOCKED" },
+      "ResultPath": "$.rejection",
+      "Next": "RecordRejection"
+    },
+    "RejectProductNotFound": {
+      "Type": "Pass",
+      "Result": { "reason": "PRODUCT_NOT_FOUND" },
+      "ResultPath": "$.rejection",
+      "Next": "RecordRejection"
+    },
+    "RejectInsufficientStock": {
+      "Type": "Pass",
+      "Result": { "reason": "INSUFFICIENT_STOCK" },
+      "ResultPath": "$.rejection",
+      "Next": "RecordRejection"
+    },
+    "RejectPaymentDeclined": {
+      "Type": "Pass",
+      "Result": { "reason": "PAYMENT_DECLINED" },
+      "ResultPath": "$.rejection",
+      "Next": "RecordRejection"
+    },
+    "RejectPaymentUnavailable": {
+      "Type": "Pass",
+      "Result": { "reason": "PAYMENT_UNAVAILABLE" },
+      "ResultPath": "$.rejection",
+      "Next": "RecordRejection"
+    },
+    "RejectStockConflict": {
+      "Type": "Pass",
+      "Result": { "reason": "INSUFFICIENT_STOCK_AT_FINALIZE" },
+      "ResultPath": "$.rejection",
+      "Next": "RecordRejection"
+    },
+    "RejectSystemError": {
+      "Type": "Pass",
+      "Result": { "reason": "SYSTEM_ERROR" },
+      "ResultPath": "$.rejection",
+      "Next": "RecordRejection"
+    },
+    "RecordRejection": {
+      "Type": "Task",
+      "Comment": "Persist the outcome (REJECTED or FAILED) with the reason and details.",
+      "Resource": "${RecordRejectionFunctionArn}",
+      "Parameters": {
+        "state.$": "$",
+        "executionArn.$": "$$.Execution.Id"
+      },
+      "ResultPath": "$.rejection",
+      "Retry": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "ResultPath": "$.recordError",
+          "Next": "RecordingFailed"
+        }
+      ],
+      "Next": "IsSystemFailure"
+    },
+    "IsSystemFailure": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Variable": "$.rejection.status",
+          "StringEquals": "FAILED",
+          "Next": "OrderProcessingFailed"
+        }
+      ],
+      "Default": "OrderRejected"
+    },
+    "OrderRejected": {
+      "Type": "Fail",
+      "Comment": "Business rejection. The execution is shown as failed so it stands out in the console and in CloudWatch metrics.",
+      "ErrorPath": "$.rejection.reason",
+      "CausePath": "$.rejection.message"
+    },
+    "OrderProcessingFailed": {
+      "Type": "Fail",
+      "Comment": "Unexpected technical error; any captured payment was refunded.",
+      "ErrorPath": "$.rejection.reason",
+      "CausePath": "$.rejection.message"
+    },
+    "RecordingFailed": {
+      "Type": "Fail",
+      "Error": "RecordingFailed",
+      "Cause": "The order outcome could not be written to DynamoDB. See the RecordRejection task in the execution history."
+    }
+  }
+}

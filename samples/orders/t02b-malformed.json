@@ -1,0 +1,4 @@
+{
+  "orderId": "ORD-1016",
+  "customerId": "CUST-101",
+  "items": [ { "productId": "P100", "quantity": 1 }

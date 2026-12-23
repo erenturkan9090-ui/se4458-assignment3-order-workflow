@@ -1,0 +1,383 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  SE 4458 Assignment 3 - Serverless order processing with AWS Step Functions,
+  Lambda, EventBridge, EventBridge Scheduler, S3 and DynamoDB.
+
+Parameters:
+  ReportScheduleExpression:
+    Type: String
+    Default: rate(5 minutes)
+    Description: >
+      How often the reporting workflow runs. Demo: rate(5 minutes).
+      Production suggestion: cron(5 0 * * ? *) together with ReportPeriod=PREVIOUS_DAY.
+  ReportPeriod:
+    Type: String
+    Default: TODAY
+    AllowedValues: [TODAY, PREVIOUS_DAY]
+    Description: Period covered by each scheduled report.
+  ReportScheduleState:
+    Type: String
+    Default: ENABLED
+    AllowedValues: [ENABLED, DISABLED]
+    Description: Set to DISABLED after recording the demo to stop scheduled runs.
+
+Globals:
+  Function:
+    Runtime: python3.13
+    Architectures: [arm64]
+    MemorySize: 256
+    Timeout: 15
+    Tracing: Active
+    Layers:
+      - !Ref SharedLayer
+    Environment:
+      Variables:
+        ORDERS_TABLE: !Ref OrdersTable
+        PRODUCTS_TABLE: !Ref ProductsTable
+        CUSTOMERS_TABLE: !Ref CustomersTable
+        LOG_LEVEL: INFO
+
+Resources:
+  # ---------------------------------------------------------------- storage
+  OrdersBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "${AWS::StackName}-orders-${AWS::AccountId}"
+      # Send S3 events to EventBridge (the rule below decides what starts a workflow)
+      NotificationConfiguration:
+        EventBridgeConfiguration:
+          EventBridgeEnabled: true
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+
+  ReportsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      # Separate bucket: writing a report can never trigger the order workflow.
+      BucketName: !Sub "${AWS::StackName}-reports-${AWS::AccountId}"
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+
+  CustomersTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "${AWS::StackName}-Customers"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: customerId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: customerId
+          KeyType: HASH
+
+  ProductsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "${AWS::StackName}-Products"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: productId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: productId
+          KeyType: HASH
+
+  OrdersTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "${AWS::StackName}-Orders"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: orderId
+          AttributeType: S
+        - AttributeName: processingDate
+          AttributeType: S
+        - AttributeName: processedAt
+          AttributeType: S
+      KeySchema:
+        - AttributeName: orderId
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        # Sparse index: only orders with a final outcome have processingDate.
+        - IndexName: ByProcessingDate
+          KeySchema:
+            - AttributeName: processingDate
+              KeyType: HASH
+            - AttributeName: processedAt
+              KeyType: RANGE
+          Projection:
+            ProjectionType: INCLUDE
+            NonKeyAttributes: [status, totalAmount, rejectionReason, customerId]
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: false
+
+  # ---------------------------------------------------------------- code
+  SharedLayer:
+    Type: AWS::Serverless::LayerVersion
+    Properties:
+      LayerName: !Sub "${AWS::StackName}-orderlib"
+      Description: Shared validation, pricing and DynamoDB helpers
+      # Zipped as-is: src/shared/python/orderlib -> /opt/python/orderlib in Lambda.
+      # No third-party packages, so no build step is needed (boto3 is in the runtime).
+      ContentUri: src/shared/
+      CompatibleRuntimes: [python3.13]
+      CompatibleArchitectures: [arm64]
+
+  LoadOrderFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-LoadOrder"
+      CodeUri: src/functions/load_order/
+      Handler: app.lambda_handler
+      Policies:
+        - S3ReadPolicy:
+            BucketName: !Ref OrdersBucket
+
+  ValidateOrderFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-ValidateOrder"
+      CodeUri: src/functions/validate_order/
+      Handler: app.lambda_handler
+
+  CheckCustomerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-CheckCustomer"
+      CodeUri: src/functions/check_customer/
+      Handler: app.lambda_handler
+      Policies:
+        - DynamoDBReadPolicy:
+            TableName: !Ref CustomersTable
+
+  CheckItemAvailabilityFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-CheckItemAvailability"
+      CodeUri: src/functions/check_item_availability/
+      Handler: app.lambda_handler
+      Policies:
+        - DynamoDBReadPolicy:
+            TableName: !Ref ProductsTable
+
+  CalculateTotalFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-CalculateTotal"
+      CodeUri: src/functions/calculate_total/
+      Handler: app.lambda_handler
+
+  ProcessPaymentFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-ProcessPayment"
+      CodeUri: src/functions/process_payment/
+      Handler: app.lambda_handler
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref OrdersTable
+
+  FinalizeOrderFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-FinalizeOrder"
+      CodeUri: src/functions/finalize_order/
+      Handler: app.lambda_handler
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref OrdersTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref ProductsTable
+
+  RefundPaymentFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-RefundPayment"
+      CodeUri: src/functions/refund_payment/
+      Handler: app.lambda_handler
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref OrdersTable
+
+  NotifyCustomerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-NotifyCustomer"
+      CodeUri: src/functions/notify_customer/
+      Handler: app.lambda_handler
+      Policies:
+        - DynamoDBReadPolicy:
+            TableName: !Ref CustomersTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref OrdersTable
+
+  RecordRejectionFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-RecordRejection"
+      CodeUri: src/functions/record_rejection/
+      Handler: app.lambda_handler
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref OrdersTable
+
+  GenerateReportFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-GenerateReport"
+      CodeUri: src/functions/generate_report/
+      Handler: app.lambda_handler
+      Timeout: 60
+      Policies:
+        - DynamoDBReadPolicy:
+            TableName: !Ref OrdersTable
+
+  # ---------------------------------------------------------------- workflows
+  OrderProcessingLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/vendedlogs/states/${AWS::StackName}-OrderProcessing"
+      RetentionInDays: 14
+
+  ReportingLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/vendedlogs/states/${AWS::StackName}-Reporting"
+      RetentionInDays: 14
+
+  OrderProcessingStateMachine:
+    Type: AWS::Serverless::StateMachine
+    Properties:
+      Name: !Sub "${AWS::StackName}-OrderProcessing"
+      Type: STANDARD
+      DefinitionUri: statemachines/order-processing.asl.json
+      DefinitionSubstitutions:
+        LoadOrderFunctionArn: !GetAtt LoadOrderFunction.Arn
+        ValidateOrderFunctionArn: !GetAtt ValidateOrderFunction.Arn
+        CheckCustomerFunctionArn: !GetAtt CheckCustomerFunction.Arn
+        CheckItemAvailabilityFunctionArn: !GetAtt CheckItemAvailabilityFunction.Arn
+        CalculateTotalFunctionArn: !GetAtt CalculateTotalFunction.Arn
+        ProcessPaymentFunctionArn: !GetAtt ProcessPaymentFunction.Arn
+        FinalizeOrderFunctionArn: !GetAtt FinalizeOrderFunction.Arn
+        RefundPaymentFunctionArn: !GetAtt RefundPaymentFunction.Arn
+        NotifyCustomerFunctionArn: !GetAtt NotifyCustomerFunction.Arn
+        RecordRejectionFunctionArn: !GetAtt RecordRejectionFunction.Arn
+        OrdersTableName: !Ref OrdersTable
+      Tracing:
+        Enabled: true
+      Logging:
+        Level: ALL
+        IncludeExecutionData: true
+        Destinations:
+          - CloudWatchLogsLogGroup:
+              LogGroupArn: !GetAtt OrderProcessingLogGroup.Arn
+      Policies:
+        - LambdaInvokePolicy:
+            FunctionName: !Ref LoadOrderFunction
+        - LambdaInvokePolicy:
+            FunctionName: !Ref ValidateOrderFunction
+        - LambdaInvokePolicy:
+            FunctionName: !Ref CheckCustomerFunction
+        - LambdaInvokePolicy:
+            FunctionName: !Ref CheckItemAvailabilityFunction
+        - LambdaInvokePolicy:
+            FunctionName: !Ref CalculateTotalFunction
+        - LambdaInvokePolicy:
+            FunctionName: !Ref ProcessPaymentFunction
+        - LambdaInvokePolicy:
+            FunctionName: !Ref FinalizeOrderFunction
+        - LambdaInvokePolicy:
+            FunctionName: !Ref RefundPaymentFunction
+        - LambdaInvokePolicy:
+            FunctionName: !Ref NotifyCustomerFunction
+        - LambdaInvokePolicy:
+            FunctionName: !Ref RecordRejectionFunction
+        - DynamoDBWritePolicy:
+            TableName: !Ref OrdersTable
+        - CloudWatchLogsFullAccess
+      Events:
+        OrderFileUploaded:
+          Type: EventBridgeRule
+          Properties:
+            RuleName: !Sub "${AWS::StackName}-order-file-uploaded"
+            # Only new .json files under incoming/ in the orders bucket start a workflow.
+            # Reports live in another bucket, so the workflow can never trigger itself.
+            Pattern:
+              source: [aws.s3]
+              detail-type: [Object Created]
+              detail:
+                bucket:
+                  name: [!Ref OrdersBucket]
+                object:
+                  key: [{ wildcard: "incoming/*.json" }]
+
+  ReportingStateMachine:
+    Type: AWS::Serverless::StateMachine
+    Properties:
+      Name: !Sub "${AWS::StackName}-Reporting"
+      Type: STANDARD
+      DefinitionUri: statemachines/reporting.asl.json
+      DefinitionSubstitutions:
+        GenerateReportFunctionArn: !GetAtt GenerateReportFunction.Arn
+        ReportsBucketName: !Ref ReportsBucket
+      Tracing:
+        Enabled: true
+      Logging:
+        Level: ALL
+        IncludeExecutionData: true
+        Destinations:
+          - CloudWatchLogsLogGroup:
+              LogGroupArn: !GetAtt ReportingLogGroup.Arn
+      Policies:
+        - LambdaInvokePolicy:
+            FunctionName: !Ref GenerateReportFunction
+        - S3WritePolicy:
+            BucketName: !Ref ReportsBucket
+        - CloudWatchLogsFullAccess
+      Events:
+        ReportSchedule:
+          Type: ScheduleV2
+          Properties:
+            Name: !Sub "${AWS::StackName}-order-report"
+            ScheduleExpression: !Ref ReportScheduleExpression
+            ScheduleExpressionTimezone: UTC
+            State: !Ref ReportScheduleState
+            FlexibleTimeWindow:
+              Mode: "OFF"
+            Input: !Sub '{"period": "${ReportPeriod}"}'
+            RetryPolicy:
+              MaximumRetryAttempts: 3
+              MaximumEventAgeInSeconds: 3600
+
+Outputs:
+  OrdersBucketName:
+    Description: Upload order files to s3://<this bucket>/incoming/
+    Value: !Ref OrdersBucket
+  ReportsBucketName:
+    Description: Generated reports are written here under reports/
+    Value: !Ref ReportsBucket
+  OrdersTableName:
+    Value: !Ref OrdersTable
+  ProductsTableName:
+    Value: !Ref ProductsTable
+  CustomersTableName:
+    Value: !Ref CustomersTable
+  OrderProcessingStateMachineArn:
+    Value: !Ref OrderProcessingStateMachine
+  ReportingStateMachineArn:
+    Value: !Ref ReportingStateMachine

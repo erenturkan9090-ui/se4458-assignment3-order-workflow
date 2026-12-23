@@ -1,0 +1,20 @@
+{
+  "orderId": "ORD-1005",
+  "customerId": "CUST-102",
+  "items": [
+    {
+      "productId": "P300",
+      "quantity": 1
+    },
+    {
+      "productId": "P200",
+      "quantity": 1
+    },
+    {
+      "productId": "P100",
+      "quantity": 2
+    }
+  ],
+  "paymentMethod": "DEBIT_CARD",
+  "deliveryType": "STANDARD"
+}

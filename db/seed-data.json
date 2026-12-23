@@ -1,0 +1,14 @@
+{
+  "customers": [
+    { "customerId": "CUST-101", "name": "Ayse Yilmaz", "email": "ayse.yilmaz@example.com", "eligibilityStatus": "ACTIVE" },
+    { "customerId": "CUST-102", "name": "Mehmet Demir", "email": "mehmet.demir@example.com", "eligibilityStatus": "ACTIVE" },
+    { "customerId": "CUST-103", "name": "Blocked Buyer", "email": "blocked.buyer@example.com", "eligibilityStatus": "BLOCKED" }
+  ],
+  "products": [
+    { "productId": "P100", "name": "Wireless Mouse", "unitPrice": "25.00", "availableQuantity": 100 },
+    { "productId": "P200", "name": "Mechanical Keyboard", "unitPrice": "80.00", "availableQuantity": 50 },
+    { "productId": "P300", "name": "27-inch 4K Monitor", "unitPrice": "450.00", "availableQuantity": 20 },
+    { "productId": "P400", "name": "USB-C Docking Station", "unitPrice": "120.00", "availableQuantity": 3 },
+    { "productId": "P500", "name": "Limited Edition Headset", "unitPrice": "199.99", "availableQuantity": 1 }
+  ]
+}

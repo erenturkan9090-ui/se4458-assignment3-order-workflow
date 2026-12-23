@@ -1,0 +1,92 @@
+{
+  "Comment": "Scheduled reporting workflow. Started by EventBridge Scheduler with input {\"period\": \"TODAY\"} or {\"period\": \"PREVIOUS_DAY\"}.",
+  "StartAt": "GenerateReport",
+  "States": {
+    "GenerateReport": {
+      "Type": "Task",
+      "Comment": "Query processed orders for the period (GSI ByProcessingDate) and build the summary.",
+      "Resource": "${GenerateReportFunctionArn}",
+      "Parameters": {
+        "period.$": "$.period",
+        "generatedAt.$": "$$.Execution.StartTime"
+      },
+      "ResultPath": "$.result",
+      "Retry": [
+        {
+          "ErrorEquals": ["Lambda.ServiceException", "Lambda.AWSLambdaException", "Lambda.SdkClientException", "Lambda.TooManyRequestsException", "ClientError"],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "ResultPath": "$.error",
+          "Next": "ReportFailed"
+        }
+      ],
+      "Next": "AnyOrdersProcessed"
+    },
+    "AnyOrdersProcessed": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Variable": "$.result.report.totalProcessedOrders",
+          "NumericEquals": 0,
+          "Next": "MarkEmptyPeriod"
+        }
+      ],
+      "Default": "StoreReport"
+    },
+    "MarkEmptyPeriod": {
+      "Type": "Pass",
+      "Comment": "An empty period still produces a report (all zeros), so a missing file always means a failure.",
+      "Result": "No orders were processed during the reporting period.",
+      "ResultPath": "$.result.report.note",
+      "Next": "StoreReport"
+    },
+    "StoreReport": {
+      "Type": "Task",
+      "Comment": "Write the report to S3 directly through the AWS SDK integration (no Lambda needed).",
+      "Resource": "arn:aws:states:::aws-sdk:s3:putObject",
+      "Parameters": {
+        "Bucket": "${ReportsBucketName}",
+        "Key.$": "$.result.reportKey",
+        "Body.$": "$.result.report",
+        "ContentType": "application/json"
+      },
+      "ResultPath": "$.s3",
+      "Retry": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "ResultPath": "$.error",
+          "Next": "ReportFailed"
+        }
+      ],
+      "Next": "ReportStored"
+    },
+    "ReportStored": {
+      "Type": "Pass",
+      "Parameters": {
+        "bucket": "${ReportsBucketName}",
+        "key.$": "$.result.reportKey",
+        "summary.$": "$.result.report"
+      },
+      "End": true
+    },
+    "ReportFailed": {
+      "Type": "Fail",
+      "Error": "ReportGenerationFailed",
+      "Cause": "The summary report could not be generated or stored. See the failed task in the execution history."
+    }
+  }
+}

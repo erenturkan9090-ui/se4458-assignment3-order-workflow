@@ -1,0 +1,12 @@
+{
+  "orderId": "ORD-1004",
+  "customerId": "CUST-103",
+  "items": [
+    {
+      "productId": "P100",
+      "quantity": 1
+    }
+  ],
+  "paymentMethod": "CREDIT_CARD",
+  "deliveryType": "STANDARD"
+}

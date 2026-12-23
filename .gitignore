@@ -1,0 +1,9 @@
+.aws-sam/
+samconfig.toml
+__pycache__/
+*.pyc
+.venv/
+venv/
+.pytest_cache/
+.env
+Demo_Video_Rehberi.pdf
